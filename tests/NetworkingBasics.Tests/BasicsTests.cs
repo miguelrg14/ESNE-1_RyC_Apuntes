@@ -1,7 +1,9 @@
 using System.Net;
 using System.Net.Sockets;
+using NetworkingBasics.Datagrams;
 using NetworkingBasics.Echo;
 using NetworkingBasics.Exercises;
+using NetworkingBasics.Framing;
 
 namespace NetworkingBasics.Tests;
 
@@ -71,6 +73,36 @@ public class ThreadExercisesTests
         Assert.Equal(2, pool.StartedCount);
         Assert.Contains("[Ana's thread] Hello, Ana! (1/3)", lines);
         Assert.Contains("[Ben's thread] Hello, Ben! (1/3)", lines);
+    }
+}
+
+public class DemoTests
+{
+    [Fact]
+    public void Framing_OneReceiveGluesAndCuts_TheLineReaderDoesNot()
+    {
+        var lines = new List<string>();
+
+        FramingDemo.Run(lines.Add);
+
+        Assert.Contains("  one Receive got: \"attack\\nretreat\\n\"", lines);
+        Assert.Contains("  one Receive got: \"meet at \"", lines);
+        Assert.Equal(
+            new[] { "  message: \"attack\"", "  message: \"retreat\"", "  message: \"meet at noon\"" },
+            lines.TakeLast(3));
+    }
+
+    [Fact]
+    public void Udp_EachReceiveIsOneDatagram_AndTheDroppedOneNeverArrives()
+    {
+        var lines = new List<string>();
+
+        UdpDemo.Run(lines.Add);
+
+        Assert.Equal(
+            new[] { 1, 2, 4, 5 }.Select(i => $"  one Receive got: \"datagram {i}\""),
+            lines.Where(l => l.StartsWith("  one Receive", StringComparison.Ordinal)));
+        Assert.Contains(lines, l => l.Contains("on purpose"));
     }
 }
 

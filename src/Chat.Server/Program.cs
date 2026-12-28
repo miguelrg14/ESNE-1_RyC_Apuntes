@@ -1,6 +1,8 @@
 using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using Chat.Core;
 using Chat.Storage.Sqlite;
 
@@ -10,15 +12,19 @@ public static class Program
 {
     public const string DefaultDatabase = "chat-history.db";
 
+    /// <summary>An argument would be visible to other users in the process list; the variable is not.</summary>
+    public const string PasswordVariable = "CHAT_CERT_PASSWORD";
+
     private static readonly string Usage =
-        "Usage: Chat.Server [port] [--db <file> | --no-db]\n" +
+        "Usage: Chat.Server [port] [--db <file> | --no-db] [--cert <file.pfx>]\n" +
         $"  port      1-65535, default {ChatProtocol.DefaultPort}\n" +
         $"  --db      SQLite file for the history, default {DefaultDatabase}\n" +
-        "  --no-db   keep the history in memory only (lost when the server stops)";
+        "  --no-db   keep the history in memory only (lost when the server stops)\n" +
+        $"  --cert    use TLS with this certificate; its password is read from {PasswordVariable}";
 
     public static async Task<int> Main(string[] args)
     {
-        if (!TryParseArguments(args, out int port, out string? database, out string? error))
+        if (!TryParseArguments(args, out int port, out string? database, out string? certificateFile, out string? error))
         {
             Console.Error.WriteLine(error);
             Console.Error.WriteLine(Usage);
@@ -34,6 +40,28 @@ public static class Program
 
         void Log(string message) => Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] {message}");
 
+        X509Certificate2? certificate = null;
+        if (certificateFile is not null)
+        {
+            try
+            {
+                certificate = X509CertificateLoader.LoadPkcs12FromFile(
+                    certificateFile, Environment.GetEnvironmentVariable(PasswordVariable));
+            }
+            catch (Exception ex) when (ex is CryptographicException or IOException or UnauthorizedAccessException)
+            {
+                Console.Error.WriteLine($"Cannot load the certificate {certificateFile}: {ex.Message}");
+                return 1;
+            }
+
+            if (!certificate.HasPrivateKey)
+            {
+                Console.Error.WriteLine($"The certificate {certificateFile} has no private key.");
+                return 1;
+            }
+        }
+
+        using X509Certificate2? loaded = certificate;
         IMessageStore store;
         try
         {
@@ -51,10 +79,11 @@ public static class Program
 
         try
         {
-            await using var server = new ChatServer(IPAddress.Any, port, Log, new ChatRoom(store));
+            await using var server = new ChatServer(IPAddress.Any, port, Log, new ChatRoom(store), certificate: certificate);
             try
             {
                 server.Start();
+                Log(certificate is null ? "Connections are not encrypted (no --cert)." : "Connections use TLS.");
             }
             catch (SocketException ex)
             {
@@ -71,10 +100,11 @@ public static class Program
         }
     }
 
-    private static bool TryParseArguments(IReadOnlyList<string> args, out int port, out string? database, out string? error)
+    private static bool TryParseArguments(IReadOnlyList<string> args, out int port, out string? database, out string? certificateFile, out string? error)
     {
         port = ChatProtocol.DefaultPort;
         database = DefaultDatabase;
+        certificateFile = null;
         error = null;
         bool portSeen = false;
 
@@ -82,6 +112,12 @@ public static class Program
         {
             switch (args[i])
             {
+                case "--cert" when i + 1 < args.Count:
+                    certificateFile = args[++i];
+                    break;
+                case "--cert":
+                    error = "--cert needs a file name.";
+                    return false;
                 case "--no-db":
                     database = null;
                     break;

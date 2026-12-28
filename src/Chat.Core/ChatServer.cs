@@ -1,11 +1,15 @@
+using System.Diagnostics;
 using System.Net;
+using System.Net.Security;
 using System.Net.Sockets;
+using System.Security.Authentication;
+using System.Security.Cryptography.X509Certificates;
 
 namespace Chat.Core;
 
 /// <summary>
 /// Group chat server. It accepts any number of clients; each one is served by its own asynchronous task,
-/// so a slow client never blocks the others (the async version of "one thread per client").
+/// and has its own outgoing queue, so a slow client never blocks the others.
 /// </summary>
 public sealed class ChatServer : IAsyncDisposable
 {
@@ -13,11 +17,19 @@ public sealed class ChatServer : IAsyncDisposable
     private readonly Action<string> _log;
     private readonly List<Task> _clients = [];
     private readonly Lock _clientsGate = new();
+    private readonly ChatServerOptions _options;
+    private readonly X509Certificate2? _certificate;
+    private int _admitted;
 
     /// <param name="port">0 lets the operating system choose a free port (used by the tests).</param>
     /// <param name="log">Where server events are written; the console app passes Console.WriteLine.</param>
-    public ChatServer(IPAddress address, int port, Action<string>? log = null, ChatRoom? room = null)
+    /// <param name="certificate">With a certificate (and its private key) every connection uses TLS.</param>
+    public ChatServer(
+        IPAddress address, int port, Action<string>? log = null, ChatRoom? room = null,
+        ChatServerOptions? options = null, X509Certificate2? certificate = null)
     {
+        _options = options ?? new ChatServerOptions();
+        _certificate = certificate;
         _listener = new TcpListener(address, port);
         _log = log ?? (_ => { });
         Room = room ?? new ChatRoom();
@@ -42,9 +54,28 @@ public sealed class ChatServer : IAsyncDisposable
         {
             while (!cancellationToken.IsCancellationRequested)
             {
-                TcpClient client = await _listener.AcceptTcpClientAsync(cancellationToken).ConfigureAwait(false);
-                _log($"Connection from {client.Client.RemoteEndPoint}.");
-                Task task = ServeClientAsync(client, cancellationToken);
+                TcpClient client;
+                try
+                {
+                    client = await _listener.AcceptTcpClientAsync(cancellationToken).ConfigureAwait(false);
+                    _log($"Connection from {client.Client.RemoteEndPoint}.");
+                }
+                catch (SocketException ex)
+                {
+                    // One client that leaves while it connects must not stop the server for everybody.
+                    _log($"Could not accept a connection: {ex.Message}");
+                    await Task.Delay(100, cancellationToken).ConfigureAwait(false);
+                    continue;
+                }
+
+                // Only this loop adds to the count, so checking and then incrementing is safe.
+                bool admitted = Volatile.Read(ref _admitted) < _options.MaxClients;
+                if (admitted)
+                {
+                    Interlocked.Increment(ref _admitted);
+                }
+
+                Task task = ServeClientAsync(client, admitted, cancellationToken);
                 lock (_clientsGate)
                 {
                     _clients.RemoveAll(t => t.IsCompleted);
@@ -78,59 +109,150 @@ public sealed class ChatServer : IAsyncDisposable
         return ValueTask.CompletedTask;
     }
 
-    private async Task ServeClientAsync(TcpClient client, CancellationToken cancellationToken)
+    private async Task ServeClientAsync(TcpClient client, bool admitted, CancellationToken cancellationToken)
     {
         using (client)
-        await using (var connection = new LineConnection(client.GetStream()))
         {
+            ClientSession? session = null;
+            SslStream? tls = null;
             TcpMember? member = null;
             try
             {
-                member = await RegisterAsync(connection, cancellationToken).ConfigureAwait(false);
-                if (member is null)
+                Stream stream = client.GetStream();
+                if (_certificate is not null)
                 {
-                    return; // The client left before choosing a nickname.
+                    stream = tls = new SslStream(stream);
+                    await AuthenticateAsync(tls, cancellationToken).ConfigureAwait(false);
                 }
 
-                await ChatLoopAsync(connection, member, cancellationToken).ConfigureAwait(false);
+                session = new ClientSession(client, stream, _options);
+                if (!admitted)
+                {
+                    _log("Server full: connection refused.");
+                    session.Send(ChatProtocol.ServerFullNotice);
+                    return;
+                }
+
+                using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, session.Aborted);
+                member = await RegisterAsync(session, stop.Token).ConfigureAwait(false);
+                if (member is null)
+                {
+                    return; // The client left, or took too long, before choosing a nickname.
+                }
+
+                await SendWelcomeAsync(member, stop.Token).ConfigureAwait(false);
+                await Room.AnnounceAsync($"{member.Nickname} joined the chat", except: member, stop.Token).ConfigureAwait(false);
+                await ChatLoopAsync(session, member, stop.Token).ConfigureAwait(false);
             }
-            catch (Exception ex) when (ex is IOException or OperationCanceledException or ObjectDisposedException)
+            catch (LineTooLongException)
             {
-                // Connection lost or server stopping: handled below like a normal goodbye.
+                _log("Line too long: disconnecting.");
+                session?.Send(ChatProtocol.LineTooLongNotice);
+            }
+            catch (TimeoutException)
+            {
+                _log($"{member?.Nickname} did not answer the heartbeat.");
+            }
+            catch (Exception ex) when (ex is IOException or OperationCanceledException or ObjectDisposedException or AuthenticationException)
+            {
+                // Connection lost, handshake failed or server stopping: handled below like a normal goodbye.
             }
             finally
             {
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    session?.Send(ChatProtocol.ShutdownNotice);
+                }
+
                 if (member is not null && Room.Leave(member))
                 {
                     _log($"{member.Nickname} disconnected.");
                     await Room.AnnounceAsync($"{member.Nickname} left the chat", except: member, CancellationToken.None).ConfigureAwait(false);
                 }
+
+                if (admitted)
+                {
+                    Interlocked.Decrement(ref _admitted);
+                }
+
+                if (session is not null)
+                {
+                    await session.CloseAsync(_options.CloseTimeout).ConfigureAwait(false);
+                }
+
+                if (tls is not null)
+                {
+                    await tls.DisposeAsync().ConfigureAwait(false);
+                }
             }
         }
     }
 
-    /// <summary>Asks for a nickname until the client sends a valid, free one.</summary>
-    private async Task<TcpMember?> RegisterAsync(LineConnection connection, CancellationToken cancellationToken)
+    private async Task AuthenticateAsync(SslStream tls, CancellationToken cancellationToken)
     {
-        await connection.WriteLineAsync(ChatProtocol.NicknamePrompt, cancellationToken).ConfigureAwait(false);
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        limit.CancelAfter(_options.TlsHandshakeTimeout);
+        await tls.AuthenticateAsServerAsync(new SslServerAuthenticationOptions { ServerCertificate = _certificate }, limit.Token)
+            .ConfigureAwait(false);
+    }
+
+    /// <summary>Asks for a nickname until the client sends a valid, free one, within a time limit.</summary>
+    private async Task<TcpMember?> RegisterAsync(ClientSession session, CancellationToken cancellationToken)
+    {
+        session.Send(ChatProtocol.NicknamePrompt);
+        long started = Stopwatch.GetTimestamp();
         while (true)
         {
-            string? nickname = await connection.ReadLineAsync(cancellationToken).ConfigureAwait(false);
+            TimeSpan left = _options.NicknameTimeout - Stopwatch.GetElapsedTime(started);
+            string? nickname;
+            try
+            {
+                // WaitAsync gives up waiting without cancelling the socket read, so the notice can still be sent.
+                nickname = await session.ReadLineAsync().AsTask()
+                    .WaitAsync(left > TimeSpan.Zero ? left : TimeSpan.Zero, cancellationToken).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                session.Send(ChatProtocol.NicknameTimeoutNotice);
+                return null;
+            }
+
             if (nickname is null)
             {
                 return null;
             }
 
-            var member = new TcpMember(nickname.Trim(), connection);
+            if (nickname == ChatProtocol.Pong)
+            {
+                continue;
+            }
+
+            var member = new TcpMember(nickname.Trim(), session);
             if (Room.TryJoin(member, out string? error))
             {
                 _log($"{member.Nickname} joined.");
-                await SendWelcomeAsync(member, cancellationToken).ConfigureAwait(false);
-                await Room.AnnounceAsync($"{member.Nickname} joined the chat", except: member, cancellationToken).ConfigureAwait(false);
                 return member;
             }
 
-            await connection.WriteLineAsync($"{error} Try another one:", cancellationToken).ConfigureAwait(false);
+            session.Send($"{error} Try another one:");
+        }
+    }
+
+    /// <summary>
+    /// Heartbeat: a half-open connection (cable unplugged, machine asleep) never reports an error, so a
+    /// silent client is asked for a sign of life. Any line counts. Throws TimeoutException if there is none.
+    /// </summary>
+    private async Task<string?> ReadAliveAsync(ClientSession session, CancellationToken cancellationToken)
+    {
+        Task<string?> read = session.ReadLineAsync().AsTask();
+        try
+        {
+            return await read.WaitAsync(_options.PingAfter, cancellationToken).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            session.Send(ChatProtocol.Ping);
+            return await read.WaitAsync(_options.PongTimeout, cancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -181,15 +303,28 @@ public sealed class ChatServer : IAsyncDisposable
         await member.SendAsync("---", cancellationToken).ConfigureAwait(false);
     }
 
-    private async Task ChatLoopAsync(LineConnection connection, TcpMember member, CancellationToken cancellationToken)
+    private async Task ChatLoopAsync(ClientSession session, TcpMember member, CancellationToken cancellationToken)
     {
-        while (await connection.ReadLineAsync(cancellationToken).ConfigureAwait(false) is string line)
+        var allowance = new TokenBucket(_options.MessageBurst, _options.MessagesPerSecond);
+        while (await ReadAliveAsync(session, cancellationToken).ConfigureAwait(false) is string line)
         {
+            // A client that keeps sending never reaches the waits above, so cancellation is checked here too.
+            cancellationToken.ThrowIfCancellationRequested();
+
             string text = line.Trim();
+            if (text.Length == 0 || line == ChatProtocol.Pong)
+            {
+                continue;
+            }
+
+            if (!text.Equals(ChatProtocol.QuitCommand, StringComparison.OrdinalIgnoreCase) && !allowance.TryTake())
+            {
+                session.Send(ChatProtocol.RateLimitNotice);
+                continue;
+            }
+
             switch (text.ToLowerInvariant())
             {
-                case "":
-                    break;
                 case ChatProtocol.QuitCommand:
                     await member.SendAsync("Bye!", cancellationToken).ConfigureAwait(false);
                     return;
@@ -216,11 +351,14 @@ public sealed class ChatServer : IAsyncDisposable
         }
     }
 
-    private sealed class TcpMember(string nickname, LineConnection connection) : IChatMember
+    private sealed class TcpMember(string nickname, ClientSession session) : IChatMember
     {
         public string Nickname { get; } = nickname;
 
-        public Task SendAsync(string line, CancellationToken cancellationToken = default) =>
-            connection.WriteLineAsync(line, cancellationToken);
+        public Task SendAsync(string line, CancellationToken cancellationToken = default)
+        {
+            session.Send(line);
+            return Task.CompletedTask;
+        }
     }
 }

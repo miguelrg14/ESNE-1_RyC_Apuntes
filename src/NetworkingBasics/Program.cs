@@ -1,9 +1,11 @@
+using NetworkingBasics.Datagrams;
 using NetworkingBasics.Echo;
 using NetworkingBasics.Exercises;
+using NetworkingBasics.Framing;
 
 namespace NetworkingBasics;
 
-/// <summary>The exercises that led to the chat, in the order they were done in the course.</summary>
+/// <summary>The exercises that led to the chat, in course order, and two demos added later.</summary>
 public static class Program
 {
     private static readonly (string Title, Action Run)[] Items =
@@ -11,6 +13,8 @@ public static class Program
         ("Threads: three workers running at the same time", ThreadExercises.RunParallelWorkers),
         ("Threads: one greeter thread per name you type", ThreadExercises.RunGreeters),
         ("Sockets: echo server with shared history (raw Socket API)", EchoDemo.Run),
+        ("TCP: what happens without message framing", FramingDemo.Run),
+        ("UDP: datagrams keep their edges, and can get lost", UdpDemo.Run),
     ];
 
     public static void Main()

@@ -13,5 +13,6 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\..\src\Chat.Core\Chat.Core.csproj" />
+    <ProjectReference Include="..\..\src\Chat.LoadTest\Chat.LoadTest.csproj" />
   </ItemGroup>
 </Project>

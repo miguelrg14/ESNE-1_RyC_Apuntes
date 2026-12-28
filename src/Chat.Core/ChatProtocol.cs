@@ -23,6 +23,17 @@ public static class ChatProtocol
     public const string SearchCommand = "/search";
     public const string StatsCommand = "/stats";
 
+    // Control lines of the heartbeat. They start with a control character that people do not type,
+    // so writing "PING" or "PONG" in the chat is just a message.
+    public const string Ping = "\u0001PING";
+    public const string Pong = "\u0001PONG";
+
+    public const string ServerFullNotice = "The server is full. Try again later.";
+    public const string LineTooLongNotice = "Line too long: disconnecting.";
+    public const string RateLimitNotice = "Too many messages: wait a moment. Your message was not sent.";
+    public const string NicknameTimeoutNotice = "No nickname chosen in time: disconnecting.";
+    public const string ShutdownNotice = "Server is shutting down.";
+
     public const string NicknamePrompt = "Welcome! Choose a nickname:";
 
     public static readonly string HelpText =

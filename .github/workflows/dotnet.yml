@@ -18,3 +18,11 @@ jobs:
         run: dotnet build --configuration Release --no-restore
       - name: Test
         run: dotnet test --configuration Release --no-build --verbosity normal
+
+      # The real executables: a server, then 20 clients chatting for 3 seconds. Fails if a delivery is missing.
+      - name: Load test smoke run
+        run: |
+          dotnet src/Chat.Server/bin/Release/net10.0/Chat.Server.dll 12998 --no-db > server.log &
+          trap 'kill $!' EXIT
+          sleep 2
+          timeout 60 dotnet src/Chat.LoadTest/bin/Release/net10.0/Chat.LoadTest.dll --port 12998 --clients 20 --seconds 3
